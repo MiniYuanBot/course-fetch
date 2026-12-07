@@ -1,4 +1,4 @@
-// 入口：课堂实录页面运行完整功能；播放器页面 / iframe 只运行 m3u8 自动捕获。
+// 入口：课堂实录页面运行完整功能；播放器页面 / iframe 只运行录像地址捕获。
 
 import {
   DEFAULT_TEMPLATE,
@@ -14,15 +14,15 @@ import {
   collectExclusions,
   holidayRanges,
 } from './parser.js';
-import { crawlCourse, detectCourseName, fetchDocument, locatePlaylist } from './page.js';
-import { abortError, downloadHls, gmRequest, saveBlob, withTimeout } from './downloader.js';
+import { crawlCourse, detectCourseName, fetchDocument, locateMedia } from './page.js';
+import { abortError, downloadMedia, gmRequest, mediaTypeOf, saveBlob, withTimeout } from './downloader.js';
 import { runPlayerCapture } from './capture.js';
 import { store } from './storage.js';
 import { createUI, formatBytes, formatDuration } from './ui.js';
 import { BATCH_LIMITS, createBatch, runBatch, cancelBatch, cancelBatchTask, batchProgress } from './batch.js';
 import { createRequestLimiter } from './scheduler.js';
 import { pickDownloadTarget } from './directory.js';
-import { createOutput } from './remux.js';
+import { createOutput, isMp4Filename } from './remux.js';
 
 const MAX_PAGES = 50;
 const MAX_TABS_WITHOUT_CONFIRM = 8;
@@ -31,7 +31,7 @@ const DOWNLOAD_CONCURRENCY = 4;
 function main() {
   if (typeof document === 'undefined') return;
   if (/videoList\.action/i.test(location.href)) return listPage();
-  // 其余 @match 页面（playVideo 页面、播放器 iframe）：只在有未过期的 pending capture 时捕获 m3u8
+  // 其余 @match 页面（playVideo 页面、播放器 iframe）：只在有未过期的 pending capture 时捕获录像地址
   if (window.__courseFetchCapture) return;
   window.__courseFetchCapture = true;
   runPlayerCapture().catch((e) => console.warn('[Course Fetch] 捕获失败', e));
@@ -177,13 +177,21 @@ function listPage() {
       if (signal.aborted) throw abortError();
       dl.sinkKind = target.kind;
       dl.sinkNote = target.reason;
-      sink = await target.open(dl.filename, signal);
-      if (signal.aborted) throw abortError();
-      dl.filename = sink.filename || dl.filename;
       dl.phase = 'locate';
       ui.updateDownloadUI();
 
-      const playlistUrl = await locatePlaylist(entry.watchUrl, { signal });
+      const mediaUrl = await locateMedia(entry.watchUrl, { signal });
+      if (signal.aborted) throw abortError();
+      dl.directMp4 = mediaTypeOf(mediaUrl) === 'mp4';
+      if (dl.directMp4 && !isMp4Filename(dl.filename)) {
+        dl.filename = withExtension(dl.filename, 'mp4');
+        dl.notice = '源视频是 MP4，保留原格式';
+      }
+      dl.phase = 'file';
+      ui.updateDownloadUI();
+      sink = await target.open(dl.filename, signal);
+      if (signal.aborted) throw abortError();
+      dl.filename = sink.filename || dl.filename;
       dl.phase = 'download';
       dl.startedAt = Date.now();
       ui.updateDownloadUI();
@@ -192,6 +200,7 @@ function listPage() {
       const output = createOutput({
         filename: dl.filename,
         sink,
+        directMp4: dl.directMp4,
         onFallback: async (error) => {
           const old = sink;
           sink = null;
@@ -204,21 +213,14 @@ function listPage() {
           return sink;
         },
       });
-      const result = await downloadHls({
-        playlistUrl,
+      const result = await downloadMedia({
+        mediaUrl,
         request: limitedRequest,
         write: (d) => output.write(d),
         concurrency: DOWNLOAD_CONCURRENCY,
         signal,
-        onProgress: (p) => {
-          Object.assign(dl, {
-            done: p.done,
-            total: p.total,
-            bytes: p.bytes,
-            seconds: p.seconds,
-            totalSeconds: p.totalSeconds,
-            badTs: p.badTs,
-          });
+        onProgress: (progress) => {
+          Object.assign(dl, progress);
           ui.updateDownloadUI();
         },
       });
@@ -228,8 +230,9 @@ function listPage() {
       if (signal.aborted) throw abortError();
       await sink.close();
       sink = null;
-      const size = remuxed.format === 'mp4' ? remuxed.bytes : result.bytes;
-      outcome = `已完成：${dl.filename}（${result.segments} 个分片，${formatBytes(size)}，时长 ${formatDuration(result.duration)}）`;
+      const size = formatBytes(remuxed.bytes ?? result.bytes);
+      const summary = dl.directMp4 ? size : `${result.segments} 个分片，${size}，时长 ${formatDuration(result.duration)}`;
+      outcome = `已完成：${dl.filename}（${summary}）`;
       if (result.badTs) outcome += `，但有 ${result.badTs} 个分片不是有效 TS，请检查文件`;
       if (dl.notice) outcome += `；${dl.notice}`;
       if (remuxed.warnings?.timestamps) outcome += `，${remuxed.warnings.timestamps} 处时间戳不连续已自动接续`;
@@ -298,7 +301,7 @@ function listPage() {
       batch.sinkKind = target.kind;
       batch.sinkNote = target.reason;
       await runBatch(batch, {
-        openSink: target.open, sinkKind: target.kind, locate: locatePlaylist,
+        openSink: target.open, sinkKind: target.kind, locate: locateMedia,
         request: gmRequest, limiter: requestLimiter, onChange: ui.updateDownloadUI,
       });
     } catch (error) {

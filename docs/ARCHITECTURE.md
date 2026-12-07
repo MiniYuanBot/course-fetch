@@ -10,10 +10,10 @@
   │ ui.js      Shadow DOM 面板
   ▼
 点击「下载」/「下载选中」
-  │ directory.js  选一次目录（用户手势内），每条录像创建独立文件流
-  │ capture.js    后台打开临时播放页，捕获播放器请求的 playlist.m3u8
-  │ downloader.js 请求 m3u8 / key / 分片，AES-128 解密，按序输出
-  │ remux.js      TS → MP4 流式转封装（或原样输出 TS）
+  │ directory.js  选一次目录（用户手势内），定位每条录像后再按实际格式创建文件流
+  │ capture.js    后台打开临时播放页，捕获 HLS 播放列表或播放器使用的 MP4 地址
+  │ downloader.js HLS 请求 m3u8 / key / 分片、AES-128 解密；原始 MP4 用 HTTP Range 分块读取
+  │ remux.js      HLS 的 TS 可流式转封装为 MP4；原始 MP4 直接写入
   ▼
 FileSystemWritableFileStream 直接写盘
 ```
@@ -27,8 +27,8 @@ src/
   ui.js / ui.css       # Shadow DOM 面板、Prism 风格的浅深色变量与响应式布局
   theme.js             # Prism 公开主题属性监听、独立偏好、系统主题与生命周期清理
   parser.js            # 日期节次、排序去重、排除与日期区间、文件名模板、manifest（纯函数）
-  page.js              # 教学网页面：DOM 提取、分页、课程名、定位播放列表（自动捕获，超时后手动输入）
-  capture.js           # m3u8 自动捕获：列表页打开临时播放页并等待结果；播放页用 Resource Timing 发现 m3u8
+  page.js              # 教学网页面：DOM 提取、分页、课程名、定位录像地址（自动捕获，超时后手动输入）
+  capture.js           # 自动捕获：用 Resource Timing 发现 m3u8，用 video.currentSrc 识别直链 MP4
   capture-context.js   # 捕获身份：URL fragment + 跨域父子 frame 握手
   batch.js             # 固定录像 worker 池、独立取消/失败、总体进度
   scheduler.js         # 全局 FIFO 请求上限，取消排队任务
@@ -46,24 +46,24 @@ tools/ts2mp4.mjs       # 离线把 .ts 无损转为 .mp4（与脚本共用 remux
 dist/course-fetch.user.js  # 构建产物：可直接安装的单文件 userscript
 ```
 
-`main` 组合 UI、批量调度、捕获和文件流；单条下载与批量共用 `directory` 的保存位置（目录 / OPFS / 内存），`batch` 复用 `downloadHls`；`remux` 是 `downloadHls` 的 `write` 与文件流之间独立的一层；`scheduler` 限制实际请求；`downloader` 使用 `hls` 的解析和 AES 逻辑。网络、文件流和捕获方法都通过参数注入，核心流程可以在 Node 中运行。
+`main` 组合 UI、批量调度、捕获和文件流；单条下载与批量共用 `directory` 的保存位置（目录 / OPFS / 内存），并通过 `downloadMedia` 选择 HLS 或 MP4。`scheduler` 限制实际请求；`remux` 只转封装 HLS 的 TS 数据。原始 MP4 每次最多请求 8 MiB，校验 `Content-Range` 和实际字节数后再写入，始终保存为 `.mp4`。网络、文件流和捕获方法都通过参数注入，核心流程可以在 Node 中运行。
 
 ## 脚本运行的页面
 
 | 页面 | 行为 |
 | --- | --- |
 | `*.pku.edu.cn` 下 URL 含 `videoList.action` | 课堂实录列表，运行完整功能 |
-| `*.pku.edu.cn` 下 URL 含 `playVideo.action`，以及 `onlineroomse.pku.edu.cn` | 播放页和播放器 iframe。只有存在未过期的捕获请求时才运行，用来捕获 m3u8；平时什么都不做 |
+| `*.pku.edu.cn` 下 URL 含 `playVideo.action`，以及 `onlineroomse.pku.edu.cn` | 播放页和播放器 iframe。只有存在未过期的捕获请求时才检查录像地址 |
 
 跨域请求（如 `resourcese.pku.edu.cn`）使用 `GM_xmlhttpRequest`，header 声明了 `@connect pku.edu.cn`。播放器若在其它域名，需要在 header 中添加对应的 `@match`。
 
 ## 安全边界
 
 - 只请求当前登录会话本来就能访问的资源；401/403 直接失败，不重试、不绕过。
-- 只支持 `METHOD=AES-128` 且 `KEYFORMAT=identity`；SAMPLE-AES、FairPlay、Widevine 等方案直接报「不支持」。
+- HLS 只支持明文或 `METHOD=AES-128` 且 `KEYFORMAT=identity`；不解密 SAMPLE-AES、FairPlay、Widevine 等 DRM 方案。
 - AES key 只在下载过程中保存在内存中，从不写入 storage 或日志。
 - 播放链接（「观看」/「预览」）可能带临时 token，只保存在页面内存中，不写入 storage、manifest 或复制出的清单。
-- 捕获到的 m3u8 地址经 GM storage 从播放页短暂传回列表页，读取后立即删除。
+- 捕获到的 m3u8 / MP4 地址经 GM storage 从播放页短暂传回列表页，读取后立即删除。
 
 ## 下载与并发
 
@@ -73,12 +73,12 @@ dist/course-fetch.user.js  # 构建产物：可直接安装的单文件 userscri
 | --- | --- | --- |
 | 录像 | 3 | 固定数量 worker；槽位覆盖文件创建、捕获、下载、提交和清理 |
 | 每条分片窗口 | 4 | 正在下载、已完成等待前序、解密中、正在写盘的分片都计入；写完才补充 |
-| 全局请求 | 8 | 本列表页所有任务的 m3u8、variant、key、分片和重试请求，共用 FIFO 队列 |
+| 全局请求 | 8 | 本列表页所有任务的 m3u8、variant、key、TS 分片、MP4 字节范围和重试请求，共用 FIFO 队列 |
 
 - 只创建最多 3 个 worker，不为全部录像同时创建下载 Promise。
 - 等待重试不占网络槽，排队请求可以独立取消；任何分片失败会立即结束本条，不会被卡住的前序分片遮住。
 - 网络错误最多重试 3 次，4xx 和解密错误不重试。
-- 视频数据最多保留 3 × 4 个分片窗口；AES 解密时临时同时持有密文和明文。内存取决于分片大小，不随录像长度或批次数量累积。
+- 流式写盘时，每条 HLS 最多缓存 4 个分片，AES 解密时临时同时持有密文和明文；每条原始 MP4 只保留当前数据块。内存不随录像长度或批次数量累积。
 - 全局请求上限只约束脚本发起的请求；临时播放页内播放器自己的请求由浏览器管理，最多同时存在 3 个捕获页。
 
 ## 文件写入
@@ -96,7 +96,7 @@ dist/course-fetch.user.js  # 构建产物：可直接安装的单文件 userscri
 - 没有任务身份的普通播放页不参与捕获。
 - 播放页写回结果前会再次核对任务有效期和 pending 记录。完成、失败、超时和取消时，每个任务只删除自己的键、关闭自己的临时页；任务取消后迟到的播放器不会重建结果。
 - GM storage 中的 pending 记录只有 ID 和过期时间。
-- 单条下载捕获超时（20 秒）后会弹窗让用户手动粘贴 m3u8；批量下载不弹窗，直接标记该条失败。
+- 单条下载捕获超时（20 秒）后会弹窗让用户手动粘贴 m3u8 或 MP4 地址；批量下载不弹窗，直接标记该条失败。
 
 ## 批次状态
 

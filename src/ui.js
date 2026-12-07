@@ -25,7 +25,7 @@ const PANEL_HTML = `
       <div class="hint">课程：{course} 完整名称, {courseName} 课程名, {academicYear} 学年（如 24-25）, {semester} 学期（如 1）</div>
       </details>
       <div class="preferences">
-      <label><span>输出格式</span><select class="fmt"><option value="mp4">MP4（无损转封装，推荐）</option><option value="ts">TS（原始流）</option></select></label>
+      <label><span>输出格式</span><select class="fmt"><option value="mp4">MP4（推荐）</option><option value="ts">TS（仅 HLS）</option></select></label>
       <div class="appearance">
         <label><span>外观</span><select class="theme" aria-describedby="cf-theme-source">
           <option value="prism" hidden>跟随 PKU Prism</option>
@@ -69,7 +69,7 @@ const PANEL_HTML = `
 
 const PHASE_LABEL = {
   pick: '选择保存目录',
-  locate: '打开播放页，自动捕获播放列表',
+  locate: '打开播放页，自动捕获录像地址',
   download: '下载中',
   finish: '写入文件',
   file: '创建文件',
@@ -267,7 +267,7 @@ export function createUI({ state, courseId, filenameOf, outputNameOf = filenameO
         if (!row) continue;
         const label = row.querySelector('.task-state');
         label.dataset.status = task.status;
-        const progress = task.total ? ` · ${task.done}/${task.total} 分片 · ${formatBytes(task.bytes)}` : '';
+        const progress = task.total ? ` · ${task.done}/${task.total} ${task.directMp4 ? '数据块' : '分片'} · ${formatBytes(task.bytes)}` : '';
         label.textContent = (task.status === 'completed' ? '已完成' : task.status === 'failed' ? `失败：${task.error}` :
           task.status === 'cancelled' ? '已取消' : task.aborting ? '取消中…' : PHASE_LABEL[task.phase]) + progress +
           (task.badTs ? ` · 注意：${task.badTs} 个异常 TS 分片` : '');
@@ -290,7 +290,7 @@ export function createUI({ state, courseId, filenameOf, outputNameOf = filenameO
     box.cancel.textContent = d.aborting ? '取消中…' : '取消';
 
     let line1 = PHASE_LABEL[d.phase] || d.phase;
-    if (d.total) line1 += ` · 分片 ${d.done} / ${d.total}（${pct.toFixed(0)}%）`;
+    if (d.total) line1 += ` · ${d.directMp4 ? '数据块' : '分片'} ${d.done} / ${d.total}（${pct.toFixed(0)}%）`;
     box.l1.textContent = line1;
 
     const parts = [];
@@ -303,7 +303,8 @@ export function createUI({ state, courseId, filenameOf, outputNameOf = filenameO
         if (d.done > 0 && d.done < d.total) parts.push(`剩余约 ${formatDuration((elapsed / d.done) * (d.total - d.done))}`);
       }
       parts.push(d.sinkKind === 'file' ? '直接写入磁盘' : d.sinkKind === 'opfs' ? '浏览器临时存储，完成后保存' : '内存中合并，完成后保存');
-      if (/\.mp4$/i.test(d.filename)) parts.push('边下载边转封装 MP4');
+      if (d.directMp4) parts.push('保留原始 MP4');
+      else if (/\.mp4$/i.test(d.filename)) parts.push('边下载边转封装 MP4');
     }
     box.l2.textContent = parts.join(' · ');
     box.warn.hidden = !d.badTs;

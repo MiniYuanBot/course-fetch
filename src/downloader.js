@@ -1,7 +1,12 @@
 // 下载：网络请求、取消、重试、按序并发、AES-128 解密、合并写入、进度。
-// 核心流程 downloadHls 的网络请求和写入由调用方注入，可在 Node 中测试。
+// 下载流程的网络请求和写入由调用方注入，可在 Node 中测试。
 
 import { parseM3U8, pickVariant, assertSupported, ivForSequence } from './hls.js';
+
+export function mediaTypeOf(url) {
+  const extension = /^https?:\/\/[^/?#\s]+\/[^?#\s]*\.(m3u8|mp4)(?:[?#]|$)/i.exec(String(url || ''))?.[1].toLowerCase();
+  return extension === 'm3u8' ? 'hls' : extension || null;
+}
 
 export class HttpError extends Error {
   constructor(status) {
@@ -236,11 +241,52 @@ export async function downloadHls({
   return { segments: total, duration: totalSeconds, bytes: progress.bytes, badTs: progress.badTs };
 }
 
+async function downloadMp4({
+  mediaUrl, request, write, signal, onProgress = () => {}, retryDelayMs = 1000, chunkBytes = 8 * 1024 * 1024,
+}) {
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 1) throw new RangeError('MP4 数据块大小必须是正整数');
+  const progress = { phase: 'download', done: 0, total: 0, bytes: 0, seconds: 0, totalSeconds: 0, badTs: 0 };
+  let totalBytes = 0;
+  do {
+    const start = progress.bytes;
+    const end = Math.min(start + chunkBytes, totalBytes || Infinity) - 1;
+    const resource = { kind: 'mp4-range', range: { start, end } };
+    const response = await withRetry(() => abortable(request(mediaUrl, 'arraybuffer', signal, resource), signal), {
+      delayMs: retryDelayMs, signal,
+    });
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.contentRange || '');
+    const size = Number(match?.[3]);
+    const last = Number(match?.[2]);
+    if (!Number.isSafeInteger(size) || size <= start || (totalBytes && size !== totalBytes) ||
+        Number(match?.[1]) !== start || last !== Math.min(end, size - 1) || response.data?.byteLength !== last - start + 1) {
+      throw new Error('MP4 响应的字节范围或长度不正确，已停止下载');
+    }
+    if (!totalBytes) {
+      totalBytes = size;
+      progress.total = Math.ceil(totalBytes / chunkBytes);
+      onProgress({ ...progress });
+    }
+    throwIfAborted(signal);
+    await abortable(write(new Uint8Array(response.data)), signal);
+    progress.done++;
+    progress.bytes = last + 1;
+    onProgress({ ...progress });
+  } while (progress.bytes < totalBytes);
+  return { bytes: progress.bytes, badTs: 0 };
+}
+
+export function downloadMedia({ mediaUrl, ...options }) {
+  const type = mediaTypeOf(mediaUrl);
+  if (type === 'mp4') return downloadMp4({ mediaUrl, ...options });
+  if (type === 'hls') return downloadHls({ playlistUrl: mediaUrl, ...options });
+  throw new Error('不支持的录像地址，需要 .m3u8 或 .mp4');
+}
+
 // ---- 浏览器端：请求与保存 -------------------------------------------------------------
 
 // ---- 请求诊断 ----------------------------------------------------------------------
 
-/** resource: { kind: 'playVideo' | 'frame' | 'm3u8' | 'm3u8-variant' | 'key' | 'segment', index?, total? } */
+/** resource: { kind: 'playVideo' | 'frame' | 'm3u8' | 'm3u8-variant' | 'key' | 'segment' | 'mp4-range', index?, total?, range?: { start, end } } */
 export function describeResource(resource) {
   const r = resource || {};
   switch (r.kind) {
@@ -256,6 +302,8 @@ export function describeResource(resource) {
       return 'AES key';
     case 'segment':
       return r.index ? `TS 分片 ${r.index}/${r.total}` : 'TS 分片';
+    case 'mp4-range':
+      return 'MP4 数据块';
     default:
       return '资源';
   }
@@ -302,20 +350,33 @@ function networkErrorMessage(r, hostname) {
   return msg;
 }
 
+function unsupportedRangeError() {
+  return Object.assign(new Error('服务器未返回 HTTP 206，无法分段下载 MP4'), { fatal: true });
+}
+
 /** 用当前登录会话请求资源。有 GM_xmlhttpRequest 时用它（可跨域），否则退回同源 fetch。 */
 export function gmRequest(url, type, signal, resource) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) return reject(abortError());
     const fail = (err, via, detail) => reject(annotateRequestError(err, { url, type, resource, via, detail }));
+    const range = resource?.range;
+    const headers = range ? { Range: `bytes=${range.start}-${range.end}` } : undefined;
+    const nonPartial = (status) => range && status >= 200 && status < 300 && status !== 206;
     if (typeof GM_xmlhttpRequest !== 'function') {
-      fetch(url, { credentials: 'include', signal })
+      fetch(url, { credentials: 'include', signal, headers })
         .then(async (res) => {
+          if (nonPartial(res.status)) {
+            res.body?.cancel().catch(() => {});
+            return reject(unsupportedRangeError());
+          }
           if (!res.ok) {
             const err = new HttpError(res.status);
             err.detail = { status: res.status, statusText: res.statusText, finalUrl: res.url };
             throw err;
           }
-          resolve({ data: type === 'text' ? await res.text() : await res.arrayBuffer(), finalUrl: res.url });
+          const result = { data: type === 'text' ? await res.text() : await res.arrayBuffer(), finalUrl: res.url };
+          if (range) result.contentRange = res.headers.get('content-range');
+          resolve(result);
         })
         .catch((e) => {
           if (e && e.name === 'AbortError') return reject(abortError());
@@ -324,22 +385,33 @@ export function gmRequest(url, type, signal, resource) {
       return;
     }
     // 跨域（如 resourcese.pku.edu.cn）需要 GM_xmlhttpRequest，携带该域名下浏览器已有的 cookie
-    const onAbort = () => {
+    const abortRequest = () => {
       try {
         xhr && xhr.abort();
       } catch (_) {
         /* ignore */
       }
+    };
+    const onAbort = () => {
+      abortRequest();
       reject(abortError());
     };
     const done = () => signal && signal.removeEventListener('abort', onAbort);
     const xhr = GM_xmlhttpRequest({
       method: 'GET',
       url,
+      headers,
       responseType: type === 'text' ? undefined : 'arraybuffer',
       timeout: 60000,
+      onreadystatechange: range ? (response) => {
+        if (response.readyState !== 2 || !nonPartial(response.status)) return;
+        done();
+        reject(unsupportedRangeError());
+        abortRequest();
+      } : undefined,
       onload: (r) => {
         done();
+        if (nonPartial(r.status)) return reject(unsupportedRangeError());
         if (r.status < 200 || r.status >= 300) {
           // 不记录 response（可能是 key 内容），只记录状态和最终地址
           return fail(new HttpError(r.status), 'GM_xmlhttpRequest', {
@@ -349,7 +421,9 @@ export function gmRequest(url, type, signal, resource) {
             responseHeaders: r.responseHeaders,
           });
         }
-        resolve({ data: type === 'text' ? r.responseText : r.response, finalUrl: r.finalUrl || url });
+        const result = { data: type === 'text' ? r.responseText : r.response, finalUrl: r.finalUrl || url };
+        if (range) result.contentRange = /^content-range:[ \t]*([^\r\n]+)/im.exec(r.responseHeaders || '')?.[1].trim();
+        resolve(result);
       },
       onerror: (r) => {
         done();

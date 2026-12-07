@@ -335,13 +335,14 @@ export function createMp4Remuxer({ write, writeAt }) {
 export const isMp4Filename = (name) => /\.mp4$/i.test(String(name));
 
 /**
- * 按文件名选择输出方式：.mp4 转封装，其它保持原始 TS。
+ * 原始 MP4 直接写入；HLS 按文件名选择转封装或保留原始 TS。
  * onFallback(error) => Promise<sink>：编码无法无损封装时提供一个新的 TS 文件流（批量模式）；不提供则直接报错。
- * 返回 { write(tsBytes), finish() => { format, ... }, format }。
+ * 返回 { write(bytes), finish() => { format, ... }, format }。
  */
-export function createOutput({ filename, sink, onFallback }) {
-  if (!isMp4Filename(filename)) {
-    return { format: 'ts', write: (data) => sink.write(data), finish: async () => ({ format: 'ts' }) };
+export function createOutput({ filename, sink, onFallback, directMp4 = false }) {
+  if (directMp4 || !isMp4Filename(filename)) {
+    const format = directMp4 ? 'mp4' : 'ts';
+    return { format, write: (data) => sink.write(data), finish: async () => ({ format }) };
   }
   let target = sink;
   let fallback = null;

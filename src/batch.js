@@ -1,7 +1,7 @@
 // 有界录像 worker 池；每个任务独立 capture / AbortController / 文件流。
-import { abortError, abortable, downloadHls, withTimeout } from './downloader.js';
+import { abortError, abortable, downloadMedia, mediaTypeOf, withTimeout } from './downloader.js';
 import { positiveInteger, createRequestLimiter } from './scheduler.js';
-import { createOutput } from './remux.js';
+import { createOutput, isMp4Filename } from './remux.js';
 import { withExtension } from './parser.js';
 
 export const BATCH_LIMITS = Object.freeze({ recordings: 3, segments: 4, requests: 8 });
@@ -80,22 +80,28 @@ export async function runBatch(batch, {
     let sink = null;
     try {
       task.status = 'running';
-      task.phase = 'file';
+      task.phase = 'locate';
       onChange();
       if (!task.watchUrl) throw new Error('该条目没有可用的播放链接');
+      const mediaUrl = await abortable(locate(task.watchUrl, { signal, allowManual: false }), signal);
+      if (signal.aborted) throw abortError();
+      task.directMp4 = mediaTypeOf(mediaUrl) === 'mp4';
+      if (task.directMp4 && !isMp4Filename(task.filename)) {
+        task.filename = withExtension(task.filename, 'mp4');
+        task.notice = '源视频是 MP4，保留原格式';
+      }
+      task.phase = 'file';
+      onChange();
       // 文件句柄创建不能 abortable：必须取得最终结果后才能可靠关闭迟到的句柄。
       sink = await openSink(task.filename, signal);
       if (signal.aborted) throw abortError();
       checkSink(sink);
       task.filename = sink.filename || task.filename;
-      task.phase = 'locate';
-      onChange();
-      const playlistUrl = await abortable(locate(task.watchUrl, { signal, allowManual: false }), signal);
       task.phase = 'download';
       task.startedAt = Date.now();
       // .mp4 边下载边转封装；编码无法无损放入 MP4 时，删除 .mp4 并在同一目录改存原始 TS（不重新编码）。
       const output = createOutput({
-        filename: task.filename, sink,
+        filename: task.filename, sink, directMp4: task.directMp4,
         onFallback: async (error) => {
           const old = sink;
           sink = null;
@@ -110,8 +116,8 @@ export async function runBatch(batch, {
           return sink;
         },
       });
-      await downloadHls({
-        playlistUrl, request: limitedRequest, write: (data) => output.write(data), signal,
+      await downloadMedia({
+        mediaUrl, request: limitedRequest, write: (data) => output.write(data), signal,
         concurrency: segmentConcurrency, retryDelayMs,
         onProgress: (progress) => { Object.assign(task, progress); onChange(); },
       });

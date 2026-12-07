@@ -1,6 +1,6 @@
 // 浏览器冒烟测试：在 headless Chrome 中加载真实 userscript，验证下载进度与取消后的页面恢复。
 // 用法：npm run smoke（先构建 dist/，再测试；可用 CHROME=/path/to/chrome 指定浏览器）
-// 本地 HTTP 服务模拟 videoList / playVideo 页面和一个 AES-128 HLS 流；脚本中没有 GM_* API 时走 fetch 分支。
+// 本地 HTTP 服务模拟 videoList / playVideo 页面、AES-128 HLS 和支持 Range 的 MP4；请求走 fetch 分支。
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -15,6 +15,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = fs.readFileSync(path.join(ROOT, 'dist', 'course-fetch.user.js'), 'utf8');
 const KEY = crypto.randomBytes(16);
 const SEGMENTS = 24;
+let directMp4;
 
 function iv(seq) {
   const b = Buffer.alloc(16);
@@ -77,10 +78,12 @@ const OUTER_HTML = (t) => `<!doctype html><html><head>
 const PLAYER_HTML = (t) => `<!doctype html><html><head><meta charset="utf-8">
 <script src="/gm-shim.js"></script><script src="/course-fetch.user.js"></script></head>
 <body><video></video><script>
-  setTimeout(() => fetch('/hls/${t}/playlist.m3u8?sig=abc'), 300);
+  setTimeout(() => {
+    ${t === 'DIRECT' ? `document.querySelector('video').src = '/vod/recording.mp4?sig=abc';` : `fetch('/hls/${t}/playlist.m3u8?sig=abc');`}
+  }, 300);
 </script></body></html>`;
 
-const LIST_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>课堂实录</title>
+const LIST_HTML = (isDirect) => `<!doctype html><html><head><meta charset="utf-8"><title>课堂实录</title>
 <script src="/gm-shim.js"></script>
 <script>
   // 测试钩子：自动确认弹窗；记录 saveBlob 保存的文件
@@ -95,7 +98,7 @@ const LIST_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>课�
   // 先模拟不支持目录写入的浏览器：单条/批量走 OPFS 临时文件分支（后面的步骤会换成真实/假的目录）
   delete window.showDirectoryPicker;
 </script></head><body>
-<table><tbody>${ROW(0, '2026-09-30', 'SLOW')}${ROW(1, '2026-09-23', 'FAST')}</tbody></table>
+<table><tbody>${isDirect ? ROW(0, '2026-12-03', 'DIRECT') : ROW(0, '2026-09-30', 'SLOW') + ROW(1, '2026-09-23', 'FAST')}</tbody></table>
 <script src="/course-fetch.user.js"></script>
 </body></html>`;
 
@@ -106,11 +109,20 @@ const server = http.createServer(async (req, res) => {
     res.end(body);
   };
   if (url.pathname === '/course-fetch.user.js') return send(200, SCRIPT, 'text/javascript; charset=utf-8');
-  if (url.pathname === '/webapps/videoList.action') return send(200, LIST_HTML);
+  if (url.pathname === '/webapps/videoList.action') return send(200, LIST_HTML(url.searchParams.get('source') === 'mp4'));
   if (url.pathname === '/gm-shim.js') return send(200, GM_SHIM, 'text/javascript; charset=utf-8');
   if (url.pathname === '/webapps/playVideo.action') return send(200, PLAY_HTML(url.searchParams.get('token')));
   if (url.pathname === '/player/outer.html') return send(200, OUTER_HTML(url.searchParams.get('token')));
   if (url.pathname === '/player/index.html') return send(200, PLAYER_HTML(url.searchParams.get('token')));
+  if (url.pathname === '/vod/recording.mp4' && directMp4) {
+    const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+    if (!range) return send(200, directMp4, 'video/mp4');
+    const start = Number(range[1]);
+    const end = Math.min(range[2] ? Number(range[2]) : Infinity, directMp4.length - 1);
+    if (start > end) return send(416, 'invalid range');
+    res.writeHead(206, { 'content-type': 'video/mp4', 'content-range': `bytes ${start}-${end}/${directMp4.length}`, 'content-length': end - start + 1 });
+    return res.end(directMp4.subarray(start, end + 1));
+  }
   let m = /^\/hls\/(\w+)\/playlist\.m3u8$/.exec(url.pathname);
   if (m) {
     const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-KEY:METHOD=AES-128,URI="/hls/key"'];
@@ -130,7 +142,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 // ---- 浏览器中执行的测试 --------------------------------------------------------
-async function pageTest() {
+async function pageTest(isDirect = false) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function until(fn, ms, what) {
     const t0 = Date.now();
@@ -144,6 +156,15 @@ async function pageTest() {
   const root = (await until(() => document.querySelector('#course-fetch-host'), 3000, '面板')).shadowRoot;
   const $ = (s) => root.querySelector(s);
   const rowBtn = (n) => root.querySelectorAll('tbody tr')[n].querySelector('button[data-row="download"]');
+  if (isDirect) {
+    await until(() => /1 条录像/.test($('.status').textContent), 5000, '直链列表扫描完成');
+    $('.fmt').value = 'ts';
+    $('.fmt').dispatchEvent(new Event('change'));
+    rowBtn(0).click();
+    await until(() => /已完成：/.test($('.status').textContent), 15000, '直链 MP4 下载完成');
+    const saved = window.__saved[0];
+    return { name: saved.name, bytes: Array.from(new Uint8Array(await saved.blob.arrayBuffer())), status: $('.status').textContent };
+  }
   const snap = () => ({
     dlHidden: $('.dl').hidden,
     l1: $('.dl-l1').textContent,
@@ -369,16 +390,22 @@ async function main() {
 
     await send('Runtime.enable');
     await send('Page.enable');
-    const load = new Promise((r, j) => {
-      const timer = setTimeout(() => j(new Error('本地模拟页面加载超时')), 10000);
-      loaded.push(() => { clearTimeout(timer); r(); });
-    });
-    await send('Page.navigate', { url: `${base}/webapps/videoList.action?course_id=_1_1` });
-    await load;
-    const r = await send('Runtime.evaluate', { expression: `(${pageTest})()`, awaitPromise: true, returnByValue: true });
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+    async function runPage(query, isDirect = false) {
+      const load = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('本地模拟页面加载超时')), 10000);
+        loaded.push(() => { clearTimeout(timer); resolve(); });
+      });
+      await send('Page.navigate', { url: `${base}/webapps/videoList.action?${query}` });
+      await load;
+      const evaluated = await send('Runtime.evaluate', { expression: `(${pageTest})(${isDirect})`, awaitPromise: true, returnByValue: true });
+      if (evaluated.exceptionDetails) throw new Error(evaluated.exceptionDetails.exception?.description || evaluated.exceptionDetails.text);
+      return evaluated.result.value;
+    }
+    const out = await runPage('course_id=_1_1');
+    directMp4 = Buffer.from(out.saved.bytes);
+    out.directMp4 = await runPage('course_id=_2_1&source=mp4', true);
     ws.close();
-    return { out: r.result.value, consoleLines };
+    return { out, consoleLines };
   } finally {
     ws?.close();
     chrome.kill();
@@ -437,6 +464,8 @@ main()
     check(out.batchConfirm.button === '确定' && /批量下载已结束：成功 1/.test(out.batchConfirm.l1) && /批量结束/.test(out.batchConfirm.header), `批次结束后等待确认：${out.batchConfirm.l1}`);
     check(out.afterConfirm.dlHidden && out.afterConfirm.header === '2 条' && out.afterConfirm.states.every((t) => t === ''), '点「确定」后进度区和每行结果清除，页面恢复');
     check(out.leftover.length === 0, `GM storage 中没有残留 capture 记录（${out.leftover.join(', ') || '无'}）`);
+    check(out.directMp4.name === 'L01-2026-12-03-第3-4节.mp4' && Buffer.from(out.directMp4.bytes).equals(directMp4) && /保留原格式/.test(out.directMp4.status),
+      `直链 MP4 通过 Range 原样保存，选 TS 时仍保留 .mp4（${out.directMp4.name}）`);
   })
   .catch((e) => {
     console.error('✖ 冒烟测试失败：', e.message);

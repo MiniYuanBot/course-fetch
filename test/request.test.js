@@ -7,8 +7,9 @@ function withGM(handler, fn) {
   const warns = [];
   const origWarn = console.warn;
   globalThis.GM_xmlhttpRequest = (opts) => {
-    setTimeout(() => handler(opts), 0);
-    return { abort() {} };
+    const xhr = { abort() { opts.onabort(); } };
+    setTimeout(() => handler(opts, xhr), 0);
+    return xhr;
   };
   console.warn = (...args) => warns.push(args);
   return Promise.resolve()
@@ -20,6 +21,8 @@ function withGM(handler, fn) {
 }
 
 const KEY_URL = 'https://resourcese.pku.edu.cn/taskflow/harpocrates/rose/key1';
+const MP4_URL = 'https://resourcese.pku.edu.cn/play/recording.mp4';
+const MP4_RANGE = { kind: 'mp4-range', range: { start: 8, end: 15 } };
 
 test('describeResource', () => {
   assert.equal(describeResource({ kind: 'playVideo' }), 'playVideo 页面');
@@ -97,6 +100,49 @@ test('gmRequest：成功时不输出诊断', () =>
       assert.equal(warns.length, 0);
     },
   ));
+
+test('gmRequest：MP4 分段请求传递 Range 并读取 Content-Range', () =>
+  withGM(
+    (options) => {
+      assert.equal(options.headers.Range, 'bytes=8-15');
+      options.onload({ status: 206, response: new ArrayBuffer(8), responseHeaders: 'Content-Range: bytes 8-15/20\r\n' });
+    },
+    async () => {
+      const response = await gmRequest(MP4_URL, 'arraybuffer', undefined, MP4_RANGE);
+      assert.equal(response.contentRange, 'bytes 8-15/20');
+      assert.equal(response.data.byteLength, 8);
+    },
+  ));
+
+test('gmRequest：服务器忽略 Range 时在收到 HTTP 200 响应头后终止请求', () => {
+  let aborted = false;
+  return withGM(
+    (options, xhr) => {
+      xhr.abort = () => { aborted = true; options.onabort(); };
+      options.onreadystatechange({ readyState: 2, status: 200 });
+    },
+    async () => {
+      await assert.rejects(gmRequest(MP4_URL, 'arraybuffer', undefined, MP4_RANGE), { fatal: true, message: /未返回 HTTP 206/ });
+      assert.equal(aborted, true);
+    },
+  );
+});
+
+test('gmRequest fetch：服务器忽略 Range 时不读取整个响应体', async () => {
+  const originalFetch = globalThis.fetch;
+  let cancelled = false;
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, MP4_URL);
+    assert.equal(options.headers.Range, 'bytes=8-15');
+    return new Response(new ReadableStream({ cancel() { cancelled = true; } }));
+  };
+  try {
+    await assert.rejects(gmRequest(MP4_URL, 'arraybuffer', undefined, MP4_RANGE), { fatal: true, message: /未返回 HTTP 206/ });
+    assert.equal(cancelled, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('downloadHls：向 request 传入资源类型', async () => {
   const kinds = [];

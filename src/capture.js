@@ -1,11 +1,11 @@
-// 自动捕获 playlist.m3u8：m3u8 由播放器运行后动态请求，不在 playVideo 页面的静态 HTML 中。
+// 自动捕获播放器运行后请求的 HLS 播放列表或原始 MP4。
 //
 // 每个任务使用独立 pending/result key。临时播放页携带 capture ID，iframe 通过父子握手继承，
-// 只有属于该任务的页面才观察 Resource Timing；普通已打开的播放器不能领取其他任务。
+// 只有属于该任务的页面才检查媒体来源；普通已打开的播放器不能领取其他任务。
 //
-// GM storage 中只保存 capture id 和过期时间；捕获到的 m3u8 地址（可能含临时 token）读取后立即删除。
+// pending 只保存 capture id 和过期时间；捕获到的媒体地址（可能含临时 token）读取后立即删除。
 
-import { abortError } from './downloader.js';
+import { abortError, mediaTypeOf } from './downloader.js';
 import { store } from './storage.js';
 import { captureTabUrl, resolveCaptureId, bridgeCaptureId } from './capture-context.js';
 
@@ -15,25 +15,24 @@ export const CAPTURE_TIMEOUT_MS = 20000;
 export const pendingKey = (id) => `${PENDING_KEY}:${id}`;
 export const resultKey = (id) => `${RESULT_KEY}:${id}`;
 
-export function isM3u8Url(url) {
-  return /^https?:\/\/\S+?\.m3u8(?:[?#]|$)/i.test(String(url || ''));
-}
-
 /**
- * 监听当前文档发出的 .m3u8 请求：先检查已有的 resource 条目，再用 PerformanceObserver 监听新条目，
- * 并定时轮询作为兜底（Observer 不可用或页面清空了缓冲区时）。返回 stop()。
+ * 用 Resource Timing 捕获 HLS 请求，并从 video.currentSrc 识别实际选中的直链 MP4。返回 stop()。
  */
-export function watchM3u8Requests(onUrl, { perf = globalThis.performance, Observer = globalThis.PerformanceObserver, pollMs = 500 } = {}) {
+export function watchMediaSource(onUrl, {
+  perf = globalThis.performance, Observer = globalThis.PerformanceObserver, doc = globalThis.document, pollMs = 500,
+} = {}) {
   let stopped = false;
   const seen = new Set();
+  const report = (url) => {
+    if (stopped || seen.has(url)) return;
+    seen.add(url);
+    onUrl(url);
+  };
   const check = (entries) => {
     // 不用 Array.from(list, fn)：教学网的 Prototype.js 会破坏它
     for (let i = 0; entries && i < entries.length && !stopped; i++) {
       const name = entries[i] && entries[i].name;
-      if (isM3u8Url(name) && !seen.has(name)) {
-        seen.add(name);
-        onUrl(name);
-      }
+      if (mediaTypeOf(name) === 'hls') report(name);
     }
   };
   const scan = () => {
@@ -41,6 +40,9 @@ export function watchM3u8Requests(onUrl, { perf = globalThis.performance, Observ
       check(perf.getEntriesByType('resource'));
     } catch (_) {
       /* ignore */
+    }
+    for (const video of doc?.querySelectorAll('video') ?? []) {
+      if (mediaTypeOf(video.currentSrc) === 'mp4') report(video.currentSrc);
     }
   };
   try {
@@ -87,7 +89,7 @@ function nudgePlayback(doc) {
 export async function runPlayerCapture({
   kv = store,
   now = Date.now,
-  watch = watchM3u8Requests,
+  watch = watchMediaSource,
   host = typeof location !== 'undefined' ? location.hostname : '',
   doc = typeof document !== 'undefined' ? document : null,
   maxWaitMs = CAPTURE_TIMEOUT_MS,
@@ -103,7 +105,7 @@ export async function runPlayerCapture({
     return pending?.id === id && pending.expires > now();
   };
   if (!valid()) return false;
-  console.info(`[Course Fetch] 正在捕获播放列表（${host}）`);
+  console.info(`[Course Fetch] 正在捕获录像地址（${host}）`);
 
   let done = false;
   let stop = () => {};
@@ -126,11 +128,11 @@ export async function runPlayerCapture({
   unlisten = kv.onChange(key, () => { if (!valid()) finish(); });
   win?.addEventListener('pagehide', finish, { once: true });
   stop = watch((url) => {
-    if (done) return;
+    if (done || !mediaTypeOf(url)) return;
     finish();
     // 取消/超时后迟到的播放器不能复活已清理的结果，更不能写入其它任务。
-    if (valid() && isM3u8Url(url)) kv.set(resultKey(id), { id, url, host });
-  });
+    if (valid()) kv.set(resultKey(id), { id, url, host });
+  }, { doc });
   if (done) stop(); // watch 同步回调时 stop 尚未赋值
   return true;
 }
@@ -141,16 +143,16 @@ function openCaptureTab(url) {
 }
 
 function captureTimeoutError(ms) {
-  const e = new Error(`自动捕获播放列表超时（${Math.round(ms / 1000)} 秒）`);
+  const e = new Error(`自动捕获录像地址超时（${Math.round(ms / 1000)} 秒）`);
   e.name = 'CaptureTimeout';
   return e;
 }
 
 /**
- * 列表页中运行：打开临时 playVideo 页面，等待播放器页面回报 m3u8 地址。
+ * 列表页中运行：打开临时 playVideo 页面，等待播放器页面回报录像地址。
  * 成功 resolve(url)；超时 reject(CaptureTimeout)；signal 中止 reject(AbortError)。任何结果都会关闭临时页并清理 storage。
  */
-export function capturePlaylist({
+export function captureMedia({
   watchUrl,
   signal,
   timeoutMs = CAPTURE_TIMEOUT_MS,
@@ -187,8 +189,9 @@ export function capturePlaylist({
       settle(value);
     };
     const accept = (val) => {
-      if (val && val.id === id && isM3u8Url(val.url)) {
-        console.info(`[Course Fetch] 已捕获播放列表（来自 ${val.host || '播放页'}）`);
+      const type = val?.id === id && mediaTypeOf(val.url);
+      if (type) {
+        console.info(`[Course Fetch] 已捕获 ${type === 'mp4' ? 'MP4' : 'HLS'} 录像地址（来自 ${val.host || '播放页'}）`);
         finish(resolve, val.url);
       }
     };

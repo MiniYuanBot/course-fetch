@@ -1,8 +1,8 @@
-// 教学网页面：课堂实录 DOM 提取、分页、课程名识别、定位播放列表。
+// 教学网页面：课堂实录 DOM 提取、分页、课程名识别、定位录像地址。
 
 import { normalizeText, parseRows, dedupeAndSort } from './parser.js';
-import { abortError } from './downloader.js';
-import { capturePlaylist } from './capture.js';
+import { abortError, mediaTypeOf } from './downloader.js';
+import { captureMedia } from './capture.js';
 
 export function resolveUrl(href, base) {
   const h = String(href || '').trim();
@@ -169,10 +169,10 @@ export async function crawlCourse({ firstDoc, firstUrl, fetchDoc, maxPages = 50,
 // ---- 播放页 ------------------------------------------------------------------
 
 /**
- * 找到 playlist.m3u8：打开临时播放页自动捕获（见 capture.js）；超时后才请用户手动粘贴。
+ * 打开临时播放页自动捕获 HLS 或 MP4 地址（见 capture.js）；超时后才请用户手动粘贴。
  * 不再猜测 playVideo 页面或其 iframe 的 HTML。
  */
-export async function locatePlaylist(watchUrl, { signal, capture = capturePlaylist, ask = askPlaylistUrl, allowManual = true } = {}) {
+export async function locateMedia(watchUrl, { signal, capture = captureMedia, ask = askMediaUrl, allowManual = true } = {}) {
   try {
     return await capture({ watchUrl, signal });
   } catch (e) {
@@ -183,14 +183,15 @@ export async function locatePlaylist(watchUrl, { signal, capture = capturePlayli
   return ask();
 }
 
-function askPlaylistUrl() {
+function askMediaUrl() {
   const manual = prompt(
-    '自动捕获播放列表超时。\n' +
-    '可以打开该录像的播放页，按 F12 → Network 搜索 “m3u8”，复制请求地址粘贴到这里：',
+    '自动捕获录像地址超时。\n' +
+    '请打开播放页，按 F12 → Network 查找 .m3u8 或 .mp4 请求，复制请求地址粘贴到这里：',
   );
-  if (manual && /^https?:\/\/\S+\.m3u8/i.test(manual.trim())) return manual.trim();
   if (manual === null) throw abortError();
-  throw new Error('未找到 playlist.m3u8');
+  const url = manual.trim();
+  if (mediaTypeOf(url)) return url;
+  throw new Error('未找到有效的 .m3u8 或 .mp4 录像地址');
 }
 
 // ---- 浏览器端：当前页面 ---------------------------------------------------------

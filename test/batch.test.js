@@ -116,7 +116,7 @@ test('捕获、HTTP、写盘、提交和创建文件失败互相隔离，剩余�
     },
   });
   assert.deepEqual(batch.tasks.map((t) => t.status), ['failed', 'failed', 'failed', 'failed', 'failed', 'completed', 'completed']);
-  assert.deepEqual(aborted.sort(), ['0', '1', '2', '3']);
+  assert.deepEqual(aborted.sort(), ['1', '2', '3']);
   assert.ok(batch.tasks.every((t) => t.controller.signal.aborted));
   assert.equal(batchProgress(batch).failed, 5);
 });
@@ -151,7 +151,7 @@ test('取消活动单条和排队单条：其他任务继续，排队条目不�
   assert.equal(limiter.active, 0); assert.equal(limiter.queued, 0);
 });
 
-test('取消整个批次：捕获立即停止，排队任务不启动，文件流全部 abort', async () => {
+test('取消整个批次：捕获立即停止，还未定位录像时不创建文件', async () => {
   const batch = createBatch(entries(30));
   let located = 0, opened = 0, aborted = 0;
   const run = runBatch(batch, {
@@ -163,7 +163,7 @@ test('取消整个批次：捕获立即停止，排队任务不启动，文件�
   await until(() => located === 3);
   cancelBatch(batch); cancelBatch(batch);
   await run;
-  assert.equal(opened, 3); assert.equal(aborted, 3);
+  assert.equal(opened, 0); assert.equal(aborted, 0);
   assert.ok(batch.tasks.every((t) => t.status === 'cancelled'));
   assert.equal(batchProgress(batch).cancelled, 30); assert.equal(batch.running, false);
 });
@@ -195,7 +195,7 @@ test('批量模式拒绝 memory sink，不进行网络下载', async () => {
   let aborted = false;
   await runBatch(batch, {
     openSink: async () => ({ kind: 'memory', abort() { aborted = true; } }),
-    locate: () => assert.fail('不应捕获'), request: () => assert.fail('不应请求'),
+    locate: async (url) => url, request: () => assert.fail('不应请求'),
   });
   assert.equal(batch.tasks[0].status, 'failed'); assert.equal(aborted, true);
   assert.match(batch.tasks[0].error, /直接写入磁盘/);
@@ -329,4 +329,25 @@ test('批量 MP4：解密后不是 TS 时失败并删除 .mp4，不回退保存'
   assert.equal(batch.tasks[0].status, 'failed');
   assert.match(batch.tasks[0].error, /不是有效的 MPEG-TS/);
   assert.equal(directory.files.size, 0);
+});
+
+test('混合批次：HLS 仍输出 TS；原始 MP4 不转封装并使用正确扩展名', async () => {
+  const batch = createBatch(entries(2));
+  const directory = writableDirectory();
+  const source = 'https://resourcese.pku.edu.cn/play/recording.mp4';
+  const original = Uint8Array.of(0, 0, 0, 8, 102, 116, 121, 112);
+  const server = hlsServer({ segments: 1 });
+  const result = await runBatch(batch, {
+    openSink: createDirectorySinkFactory(directory),
+    locate: async (url) => url.includes('/1/') ? source : url,
+    request: async (url, type, signal, resource) => url === source
+      ? { data: original.buffer, contentRange: `bytes 0-${original.length - 1}/${original.length}` }
+      : server.request(url, type, signal, resource),
+  });
+  assert.equal(result.completed, 2);
+  assert.equal(result.badTs, 0);
+  assert.deepEqual([...directory.files.keys()].sort(), ['L0.ts', 'L1.mp4']);
+  assert.deepEqual(Buffer.concat(directory.files.get('L1.mp4').chunks), Buffer.from(original));
+  assert.equal(batch.tasks[1].filename, 'L1.mp4');
+  assert.match(batch.tasks[1].notice, /保留原格式/);
 });

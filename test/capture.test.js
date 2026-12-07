@@ -5,15 +5,16 @@ import {
   RESULT_KEY,
   pendingKey,
   resultKey,
-  isM3u8Url,
-  watchM3u8Requests,
+  watchMediaSource,
   runPlayerCapture,
-  capturePlaylist,
+  captureMedia,
 } from '../src/capture.js';
-import { locatePlaylist } from '../src/page.js';
+import { locateMedia } from '../src/page.js';
+import { mediaTypeOf } from '../src/downloader.js';
 import { captureTabUrl, captureIdFromUrl, resolveCaptureId, bridgeCaptureId } from '../src/capture-context.js';
 
 const M3U8 = 'https://resourcese.pku.edu.cn/play/abc/playlist.m3u8?t=SECRET';
+const MP4 = 'https://resourcese.pku.edu.cn/play/video/vod/httpDownload/Source/recording.MP4?t=SECRET';
 const WATCH = 'https://course.pku.edu.cn/webapps/v/playVideo.action?token=x';
 
 /** 模拟多个标签页共享的 GM storage：set 时通知其它“标签页”的监听者。 */
@@ -63,20 +64,21 @@ function fakePerf(initial = []) {
   return { perf, Observer, observing: () => observerCb !== null };
 }
 
-test('isM3u8Url', () => {
-  assert.equal(isM3u8Url(M3U8), true);
-  assert.equal(isM3u8Url('https://a.pku.edu.cn/x/index.m3u8'), true);
-  assert.equal(isM3u8Url('https://a.pku.edu.cn/x/index.m3u8#t'), true);
-  assert.equal(isM3u8Url('https://a.pku.edu.cn/x/seg.ts'), false);
-  assert.equal(isM3u8Url('https://a.pku.edu.cn/x/a.m3u8x'), false);
-  assert.equal(isM3u8Url('blob:https://a/x.m3u8'), false);
-  assert.equal(isM3u8Url(null), false);
+test('mediaTypeOf：按 HTTP URL 的路径识别 HLS 和 MP4，忽略查询参数、fragment 和大小写', () => {
+  assert.equal(mediaTypeOf(M3U8), 'hls');
+  assert.equal(mediaTypeOf('https://a.pku.edu.cn/x/index.m3u8#t'), 'hls');
+  assert.equal(mediaTypeOf(MP4), 'mp4');
+  assert.equal(mediaTypeOf('https://a.pku.edu.cn/x/seg.ts'), null);
+  assert.equal(mediaTypeOf('https://a.pku.edu.cn/x/a.m3u8x'), null);
+  assert.equal(mediaTypeOf('https://a.pku.edu.cn/api?name=other.mp4'), null);
+  assert.equal(mediaTypeOf('blob:https://a/x.m3u8'), null);
+  assert.equal(mediaTypeOf(null), null);
 });
 
-test('watchM3u8Requests：已有条目（getEntriesByType）与 PerformanceObserver 新条目，去重，stop 后停止', () => {
+test('watchMediaSource：已有 HLS 请求与 PerformanceObserver 新条目，去重，stop 后停止', () => {
   const { perf, Observer, observing } = fakePerf(['https://a.pku.edu.cn/player.js', M3U8]);
   const found = [];
-  const stop = watchM3u8Requests((u) => found.push(u), { perf, Observer, pollMs: 10000 });
+  const stop = watchMediaSource((u) => found.push(u), { perf, Observer, pollMs: 10000 });
   assert.deepEqual(found, [M3U8]);
   perf.add('https://a.pku.edu.cn/seg_0.ts');
   perf.add('https://a.pku.edu.cn/v/index.m3u8');
@@ -86,10 +88,10 @@ test('watchM3u8Requests：已有条目（getEntriesByType）与 PerformanceObser
   assert.equal(observing(), false);
 });
 
-test('watchM3u8Requests：没有 PerformanceObserver 时靠轮询发现', async () => {
+test('watchMediaSource：没有 PerformanceObserver 时靠轮询发现 HLS', async () => {
   const { perf } = fakePerf();
   const found = [];
-  const stop = watchM3u8Requests((u) => found.push(u), { perf, Observer: undefined, pollMs: 5 });
+  const stop = watchMediaSource((u) => found.push(u), { perf, Observer: undefined, pollMs: 5 });
   perf.add(M3U8);
   await new Promise((r) => setTimeout(r, 30));
   stop();
@@ -109,7 +111,7 @@ test('runPlayerCapture：没有 pending 或已过期时什么都不做', async (
   assert.equal(watched, false);
 });
 
-test('capturePlaylist + runPlayerCapture：打开临时页 → 播放器页捕获 → 回传 URL → 关闭临时页并清理 storage', async () => {
+test('captureMedia + runPlayerCapture：打开临时页 → 捕获 HLS → 回传 URL → 关闭临时页并清理 storage', async () => {
   const kv = fakeKv();
   const tabs = [];
   const openTab = (url) => {
@@ -122,14 +124,14 @@ test('capturePlaylist + runPlayerCapture：打开临时页 → 播放器页捕�
         kv,
         captureId: captureIdFromUrl(url),
         host: 'onlineroomse.pku.edu.cn',
-        watch: (cb) => watchM3u8Requests(cb, { perf, Observer, pollMs: 10000 }),
+        watch: (cb) => watchMediaSource(cb, { perf, Observer, pollMs: 10000 }),
         nudgeAfterMs: 10000,
       });
       setTimeout(() => perf.add(M3U8), 10);
     }, 5);
     return tab;
   };
-  const url = await capturePlaylist({ watchUrl: WATCH, kv, openTab, timeoutMs: 2000 });
+  const url = await captureMedia({ watchUrl: WATCH, kv, openTab, timeoutMs: 2000 });
   assert.equal(url, M3U8);
   assert.equal(tabs.length, 1);
   assert.equal(tabs[0].url.split('#')[0], WATCH);
@@ -138,7 +140,30 @@ test('capturePlaylist + runPlayerCapture：打开临时页 → 播放器页捕�
   assert.equal(kv.listenerCount(), 0);
 });
 
-test('capturePlaylist：pending 中只有 id 和过期时间，不含观看链接', async () => {
+test('captureMedia：轮询捕获播放器实际选中的 MP4，忽略非播放器的 MP4 请求', async () => {
+  const kv = fakeKv();
+  const tab = { closed: false, close() { this.closed = true; } };
+  const { perf, Observer, observing } = fakePerf(['https://resourcese.pku.edu.cn/intro.mp4']);
+  const video = { currentSrc: '' };
+  const doc = { querySelectorAll: () => [video] };
+  const url = await captureMedia({
+    watchUrl: WATCH, kv, timeoutMs: 2000,
+    openTab(watchUrl) {
+      runPlayerCapture({
+        kv, doc, captureId: captureIdFromUrl(watchUrl),
+        watch: (cb, options) => watchMediaSource(cb, { perf, Observer, pollMs: 5, ...options }),
+      });
+      setTimeout(() => { video.currentSrc = MP4; }, 10);
+      return tab;
+    },
+  });
+  assert.equal(url, MP4);
+  assert.equal(tab.closed, true);
+  assert.equal(observing(), false);
+  assert.equal(kv.data.size, 0);
+});
+
+test('captureMedia：pending 中只有 id 和过期时间，不含观看链接', async () => {
   const kv = fakeKv();
   let pending = null;
   const openTab = (url) => {
@@ -146,12 +171,12 @@ test('capturePlaylist：pending 中只有 id 和过期时间，不含观看链�
     setTimeout(() => kv.set(resultKey(pending.id), { id: pending.id, url: M3U8 }), 5);
     return { close() {} };
   };
-  await capturePlaylist({ watchUrl: WATCH, kv, openTab, timeoutMs: 2000 });
+  await captureMedia({ watchUrl: WATCH, kv, openTab, timeoutMs: 2000 });
   assert.deepEqual(Object.keys(pending).sort(), ['expires', 'id']);
   assert.ok(pending.expires > Date.now());
 });
 
-test('capturePlaylist：忽略其它 capture id 的结果', async () => {
+test('captureMedia：忽略其它 capture id 的结果', async () => {
   const kv = fakeKv();
   const openTab = (url) => {
     const id = captureIdFromUrl(url);
@@ -159,10 +184,10 @@ test('capturePlaylist：忽略其它 capture id 的结果', async () => {
     setTimeout(() => kv.set(resultKey(id), { id, url: M3U8 }), 20);
     return { close() {} };
   };
-  assert.equal(await capturePlaylist({ watchUrl: WATCH, kv, openTab, timeoutMs: 2000 }), M3U8);
+  assert.equal(await captureMedia({ watchUrl: WATCH, kv, openTab, timeoutMs: 2000 }), M3U8);
 });
 
-test('capturePlaylist：值变化监听不可用时靠轮询读取结果', async () => {
+test('captureMedia：值变化监听不可用时靠轮询读取结果', async () => {
   const kv = fakeKv();
   kv.onChange = () => () => {};
   const openTab = (url) => {
@@ -170,36 +195,36 @@ test('capturePlaylist：值变化监听不可用时靠轮询读取结果', async
     setTimeout(() => kv.data.set(resultKey(id), { id, url: M3U8 }), 5);
     return { close() {} };
   };
-  assert.equal(await capturePlaylist({ watchUrl: WATCH, kv, openTab, timeoutMs: 2000, pollMs: 10 }), M3U8);
+  assert.equal(await captureMedia({ watchUrl: WATCH, kv, openTab, timeoutMs: 2000, pollMs: 10 }), M3U8);
 });
 
-test('capturePlaylist：超时 → CaptureTimeout，关闭临时页并清理', async () => {
+test('captureMedia：超时 → CaptureTimeout，关闭临时页并清理', async () => {
   const kv = fakeKv();
   const tab = { closed: false, close() { this.closed = true; } };
   await assert.rejects(
-    capturePlaylist({ watchUrl: WATCH, kv, openTab: () => tab, timeoutMs: 30 }),
+    captureMedia({ watchUrl: WATCH, kv, openTab: () => tab, timeoutMs: 30 }),
     (e) => e.name === 'CaptureTimeout' && /超时/.test(e.message),
   );
   assert.equal(tab.closed, true);
   assert.equal(kv.data.size, 0);
 });
 
-test('capturePlaylist：取消 → AbortError，关闭临时页', async () => {
+test('captureMedia：取消 → AbortError，关闭临时页', async () => {
   const kv = fakeKv();
   const ctrl = new AbortController();
   const tab = { closed: false, close() { this.closed = true; } };
   setTimeout(() => ctrl.abort(), 10);
   await assert.rejects(
-    capturePlaylist({ watchUrl: WATCH, kv, openTab: () => tab, timeoutMs: 5000, signal: ctrl.signal }),
+    captureMedia({ watchUrl: WATCH, kv, openTab: () => tab, timeoutMs: 5000, signal: ctrl.signal }),
     (e) => e.name === 'AbortError',
   );
   assert.equal(tab.closed, true);
   assert.equal(kv.data.size, 0);
 });
 
-test('locatePlaylist：捕获成功时不弹出手动输入', async () => {
+test('locateMedia：捕获成功时不弹出手动输入', async () => {
   let asked = false;
-  const url = await locatePlaylist(WATCH, {
+  const url = await locateMedia(WATCH, {
     capture: async ({ watchUrl }) => (watchUrl === WATCH ? M3U8 : null),
     ask: () => {
       asked = true;
@@ -209,24 +234,29 @@ test('locatePlaylist：捕获成功时不弹出手动输入', async () => {
   assert.equal(asked, false);
 });
 
-test('locatePlaylist：只有超时才退回手动输入；其它错误直接抛出', async () => {
-  const timeout = Object.assign(new Error('自动捕获播放列表超时（20 秒）'), { name: 'CaptureTimeout' });
+test('locateMedia：只有超时才退回手动输入，且允许填写 MP4 地址', async () => {
+  const timeout = Object.assign(new Error('自动捕获录像地址超时（20 秒）'), { name: 'CaptureTimeout' });
   const origWarn = console.warn;
+  const origPrompt = globalThis.prompt;
   console.warn = () => {};
+  globalThis.prompt = (message) => {
+    assert.match(message, /\.m3u8 或 \.mp4/);
+    return ` ${MP4} `;
+  };
   try {
-    const url = await locatePlaylist(WATCH, {
+    const url = await locateMedia(WATCH, {
       capture: async () => {
         throw timeout;
       },
-      ask: () => 'https://resourcese.pku.edu.cn/manual/playlist.m3u8',
     });
-    assert.equal(url, 'https://resourcese.pku.edu.cn/manual/playlist.m3u8');
+    assert.equal(url, MP4);
   } finally {
     console.warn = origWarn;
+    globalThis.prompt = origPrompt;
   }
   const abort = Object.assign(new Error('已取消'), { name: 'AbortError' });
   await assert.rejects(
-    locatePlaylist(WATCH, {
+    locateMedia(WATCH, {
       capture: async () => {
         throw abort;
       },
@@ -243,7 +273,7 @@ test('并发 capture：乱序回传、超时和取消仅清理自身任务，迟
   const controllers = new Map();
   const start = (id, timeoutMs = 500) => {
     const controller = new AbortController(); controllers.set(id, controller);
-    return capturePlaylist({
+    return captureMedia({
       watchUrl: WATCH, kv, signal: controller.signal, newId: () => id, timeoutMs,
       openTab(url) {
         assert.equal(captureIdFromUrl(url), id);
@@ -278,7 +308,7 @@ test('普通播放页不领取正在执行的捕获；批量捕获超时不触�
   const ordinary = fakeWindow(WATCH);
   assert.equal(await runPlayerCapture({ kv, win: ordinary, watch() { assert.fail('普通播放页不能捕获'); } }), false);
   const error = Object.assign(new Error('timeout'), { name: 'CaptureTimeout' });
-  await assert.rejects(locatePlaylist(WATCH, {
+  await assert.rejects(locateMedia(WATCH, {
     allowManual: false, capture: async () => { throw error; }, ask: () => assert.fail('批量不能弹窗'),
   }), (e) => e === error);
 });
