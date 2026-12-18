@@ -1,10 +1,11 @@
 // 有界录像 worker 池；每个任务独立 capture / AbortController / 文件流。
 import { abortError, abortable, downloadMedia, mediaTypeOf, withTimeout } from './downloader.js';
-import { positiveInteger, createRequestLimiter } from './scheduler.js';
+import { positiveInteger, createRequestLimiter, createTailPrefetch } from './scheduler.js';
 import { createOutput, isMp4Filename } from './remux.js';
 import { withExtension } from './parser.js';
 
 export const BATCH_LIMITS = Object.freeze({ recordings: 3, segments: 4, requests: 8 });
+const PREFETCH_BUFFER_THRESHOLD = 32 * 1024 * 1024;
 export const isTaskFinished = (task) => ['completed', 'failed', 'cancelled'].includes(task.status);
 
 /** 总进度按录像等权；失败/取消计入已处理，只有成功 close 的任务计入 completed。 */
@@ -64,10 +65,16 @@ export async function runBatch(batch, {
 }) {
   positiveInteger(recordingConcurrency, '录像并发数');
   positiveInteger(segmentConcurrency, '分片并发数');
-  const limitedRequest = limiter.wrap(request);
-  batch.phase = 'download';
   // 内存合并每段约等于视频大小，必须逐条；临时文件和磁盘可按录制并发处理。
   const workerCount = sinkKind === 'memory' ? 1 : recordingConcurrency;
+  const prefetch = limiter.limit > segmentConcurrency ? createTailPrefetch(limiter.limit, PREFETCH_BUFFER_THRESHOLD) : undefined;
+  let remainingDownloads = batch.tasks.length;
+  if (workerCount === 1 || remainingDownloads === 1) prefetch?.enable();
+  function mediaDone() {
+    remainingDownloads--;
+    if (remainingDownloads === 1) prefetch?.enable();
+  }
+  batch.phase = 'download';
   const checkSink = (sink) => {
     const allowed = sinkKind === 'file' ? ['file'] : ['file', 'opfs', 'memory'];
     if (!sink || !allowed.includes(sink.kind)) {
@@ -78,6 +85,7 @@ export async function runBatch(batch, {
   async function runTask(task) {
     const { signal } = task.controller;
     let sink = null;
+    let mediaFinished = false;
     try {
       task.status = 'running';
       task.phase = 'locate';
@@ -117,11 +125,13 @@ export async function runBatch(batch, {
         },
       });
       await downloadMedia({
-        mediaUrl, request: limitedRequest, write: (data) => output.write(data), signal,
-        concurrency: segmentConcurrency, retryDelayMs,
+        mediaUrl, request: limiter.wrap(request, signal), write: (data) => output.write(data), signal,
+        concurrency: segmentConcurrency, prefetch, retryDelayMs,
         onProgress: (progress) => { Object.assign(task, progress); onChange(); },
       });
       if (signal.aborted) throw abortError();
+      mediaFinished = true;
+      mediaDone();
       task.phase = 'finish';
       onChange();
       const result = await output.finish();
@@ -136,6 +146,7 @@ export async function runBatch(batch, {
       task.error = task.status === 'failed' ? error.message : '';
     } finally {
       task.controller.abort(); // 失败时立即中止同条录像剩余请求和重试。
+      if (!mediaFinished) mediaDone();
       if (sink) await withTimeout(Promise.resolve().then(() => sink.abort()), 3000);
       onChange();
     }
@@ -143,9 +154,11 @@ export async function runBatch(batch, {
   async function worker() {
     while (next < batch.tasks.length) {
       const task = batch.tasks[next++];
-      if (isTaskFinished(task)) continue;
-      if (batch.aborting) { cancelBatchTask(batch, task.key); continue; }
-      await runTask(task);
+      if (!isTaskFinished(task) && !batch.aborting) await runTask(task);
+      else {
+        if (batch.aborting) cancelBatchTask(batch, task.key);
+        mediaDone();
+      }
     }
   }
   try {

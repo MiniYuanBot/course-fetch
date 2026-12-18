@@ -60,7 +60,7 @@ function hlsServer({ segments = 10, failedId, onSegment = () => {}, payload } = 
   return { request, keyCounts, get peak() { return peak; }, get active() { return active; } };
 }
 
-test('批量 AES：录像 worker / 全局请求 / 缓存窗口有界，慢写盘按序输出，key 每条只取一次', async () => {
+test('批量 AES：录像 worker / 全局请求 / 共享缓存窗口有界，慢写盘按序输出，key 每条只取一次', async () => {
   const batch = createBatch(entries(20));
   let open = 0, maxOpen = 0, buffered = 0, peakBuffered = 0, bytes = 0;
   const server = hlsServer({ segments: 12, onSegment() { buffered++; peakBuffered = Math.max(peakBuffered, buffered); } });
@@ -95,6 +95,39 @@ test('批量 AES：录像 worker / 全局请求 / 缓存窗口有界，慢写盘
   assert.ok(peakBuffered <= 3 * 4, `缓存分片峰值 ${peakBuffered}`);
   assert.ok([...server.keyCounts.values()].every((n) => n === 1));
   assert.equal(limiter.active, 0); assert.equal(limiter.queued, 0);
+});
+
+test('批量 HLS 剩最后一条时可借用空闲请求位，并按序写入', async () => {
+  const batch = createBatch(entries(4));
+  const server = hlsServer({ segments: 12 });
+  const tail = deferred();
+  const written = [];
+  let tailRequests = 0;
+  const run = runBatch(batch, {
+    locate: async (url) => url,
+    async request(url, type, signal, resource) {
+      if (url.includes('/3/') && resource.kind === 'segment') {
+        tailRequests++;
+        await abortable(tail.promise, signal);
+      }
+      return server.request(url, type, signal, resource);
+    },
+    openSink: async (filename) => ({
+      kind: 'file',
+      write(data) { if (filename === 'L3.ts') written.push(data[2]); },
+      close() {},
+      abort() {},
+    }),
+  });
+  try {
+    await until(() => batch.tasks.slice(0, 3).every((task) => task.status === 'completed'));
+    assert.equal(tailRequests, 8);
+  } finally {
+    tail.resolve();
+    await run;
+  }
+  assert.equal(batch.tasks[3].status, 'completed');
+  assert.deepEqual(written, Array.from({ length: 12 }, (_, i) => i));
 });
 
 test('捕获、HTTP、写盘、提交和创建文件失败互相隔离，剩余录像继续完成', async () => {

@@ -90,10 +90,10 @@ export function withTimeout(promise, ms) {
 }
 
 /**
- * 最多 concurrency 个请求同时进行，但 onData 严格按 0..count-1 的顺序调用。
- * 内存中最多缓存 concurrency 个分片。signal（AbortSignal）中止时立即 reject。
+ * onData 严格按 0..count-1 的顺序调用。预取窗口包含正在写入的分片，
+ * 大小为 concurrency，批量下载收尾时可用 prefetch 扩大。signal 中止时立即 reject。
  */
-export async function fetchInOrder(count, { concurrency = 4, fetchOne, onData, signal }) {
+export async function fetchInOrder(count, { concurrency = 4, fetchOne, onData, signal, prefetch }) {
   if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError('分片并发数必须是正整数');
   throwIfAborted(signal);
   const pending = new Map();
@@ -102,20 +102,32 @@ export async function fetchInOrder(count, { concurrency = 4, fetchOne, onData, s
   signal?.addEventListener('abort', onAbort, { once: true });
   let firstError = null;
   let next = 0;
+  let bufferedBytes = 0;
   const start = () => {
     const i = next++;
-    const p = Promise.resolve().then(() => {
+    const fetched = Promise.resolve().then(() => {
       throwIfAborted(stop.signal);
       return fetchOne(i);
     });
+    const p = prefetch ? fetched.then((data) => {
+      bufferedBytes += data.byteLength;
+      return data;
+    }) : fetched;
     p.catch((error) => {
       if (!firstError) firstError = error;
       stop.abort(); // 后续分片先失败时也立即结束，不能被卡住的前序分片遮住。
     });
     pending.set(i, p);
   };
-  while (next < count && pending.size < concurrency) start();
+  const refill = () => {
+    if (stop.signal.aborted) return;
+    let windowSize = concurrency;
+    if (prefetch && bufferedBytes < prefetch.bufferThreshold) windowSize = Math.max(windowSize, prefetch.limit);
+    while (next < count && pending.size < windowSize) start();
+  };
+  const unsubscribe = prefetch?.subscribe(refill);
   try {
+    refill();
     for (let i = 0; i < count; i++) {
       const data = await abortable(pending.get(i), stop.signal);
       throwIfAborted(stop.signal);
@@ -123,15 +135,16 @@ export async function fetchInOrder(count, { concurrency = 4, fetchOne, onData, s
         throwIfAborted(stop.signal);
         return onData(i, data);
       }), stop.signal);
-      // 写入中的分片也占窗口；慢磁盘不能使缓存增长到 concurrency + 1。
-      pending.delete(i);
       throwIfAborted(stop.signal);
-      if (next < count) start();
+      pending.delete(i);
+      if (prefetch) bufferedBytes -= data.byteLength;
+      refill();
     }
   } catch (error) {
     throw firstError || error;
   } finally {
     signal?.removeEventListener('abort', onAbort);
+    unsubscribe?.();
     pending.clear();
   }
 }
@@ -174,6 +187,7 @@ export async function downloadHls({
   write,
   onProgress = () => {},
   concurrency = 4,
+  prefetch,
   retryDelayMs = 1000,
   signal,
 }) {
@@ -206,6 +220,7 @@ export async function downloadHls({
   onProgress({ ...progress });
   await fetchInOrder(total, {
     concurrency,
+    prefetch,
     signal,
     fetchOne: (i) =>
       withRetry(
