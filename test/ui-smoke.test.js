@@ -123,7 +123,10 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
     },
   };
   try {
-    vm.runInNewContext(await build({ write: false }), context);
+    // 模拟教学网加载的 Prototype.js：entries 是 toArray 的别名。
+    vm.createContext(context);
+    vm.runInContext('Array.prototype.entries = function () { return this.slice(); };', context);
+    vm.runInContext(await build({ write: false }), context);
     const root = document.shadowRoot, $ = (s) => root.querySelector(s);
     const rows = () => root.querySelectorAll('tbody tr');
     await until(() => /3 条录像/.test($('.status').textContent));
@@ -132,7 +135,8 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
 
     // 单条：与批量相同，选一次目录后直接写盘，不弹另存为、不在内存合并。
     rows()[0].querySelector('[data-row="download"]').click();
-    await until(() => /已完成：/.test($('.status').textContent));
+    await until(() => /已完成：|下载失败：/.test($('.status').textContent));
+    assert.match($('.status').textContent, /已完成：/);
     assert.equal(picks, 1); assert.equal(saves, 0); assert.equal(blobs.length, 0);
     assert.deepEqual([...files.keys()], ['L01-2026-09-20-第3-4节.mp4']);
     assert.ok([...files.values()][0].closed);

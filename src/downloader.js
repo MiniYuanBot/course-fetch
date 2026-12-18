@@ -490,7 +490,8 @@ export function memorySink(filename, save = saveBlob) {
     },
     writeAt: (position, data) => {
       let o = 0;
-      for (const [i, c] of chunks.entries()) {
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
         if (position >= o && position + data.length <= o + c.length) {
           const copy = c.slice();
           copy.set(data, position - o);

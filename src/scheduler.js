@@ -15,8 +15,9 @@ export function createRequestLimiter(limit = 8) {
     while (active < limit && queue.length) {
       let next = 0;
       let fewest = Infinity;
-      for (const [index, job] of queue.entries()) {
-        const running = activeByGroup.get(job.group) || 0;
+      // 教学网的 Prototype.js 把数组的 entries() 覆盖为 toArray()。
+      for (let index = 0; index < queue.length; index++) {
+        const running = activeByGroup.get(queue[index].group) || 0;
         if (running >= fewest) continue;
         next = index;
         fewest = running;
