@@ -5,7 +5,7 @@ import {
   holidayRanges, collectExclusions,
 } from './parser.js';
 import { store } from './storage.js';
-import { batchProgress, isTaskFinished } from './batch.js';
+import { batchProgress, batchResult, isTaskFinished } from './batch.js';
 import { mountAppearance } from './theme.js';
 import PANEL_CSS from './ui.css';
 
@@ -172,17 +172,22 @@ export function createUI({ state, courseId, filenameOf, outputNameOf = filenameO
   let tagName = '';
 
   let flashTimer = null;
-  function setStatus(msg) {
-    state.status = msg;
+  function renderStatus() {
+    ui.status.textContent = state.status.text;
+    ui.status.dataset.status = state.status.kind;
+  }
+  function setStatus(text, kind = '') {
+    state.status = { text, kind };
     render();
   }
   function flash(msg) {
     ui.status.textContent = msg;
+    ui.status.dataset.status = '';
     ui.status.classList.add('flash');
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => {
       ui.status.classList.remove('flash');
-      ui.status.textContent = state.status;
+      renderStatus();
     }, 2500);
   }
 
@@ -226,13 +231,15 @@ export function createUI({ state, courseId, filenameOf, outputNameOf = filenameO
   /** 下载进度只更新下载面板和该行按钮，不重建表格。 */
   function updateDownloadUI() {
     const d = state.download;
+    const batch = state.batch;
+    const p = batch && batchProgress(batch);
+    const batchDone = !!batch && !batch.running;
     const box = ui.dl;
-    box.root.hidden = !d && !state.batch;
-    box.root.classList.toggle('done', !!state.batch && !state.batch.running);
+    box.root.hidden = !d && !batch;
+    box.root.classList.toggle('done', batchDone);
+    box.root.dataset.status = batchDone ? batchResult(p) : '';
     ui.count.textContent = headerCount();
-    if (state.batch) {
-      const batch = state.batch;
-      const p = batchProgress(batch);
+    if (batch) {
       box.name.textContent = `批量下载 · ${p.total} 条录像`;
       box.name.title = box.name.textContent;
       box.bar.classList.toggle('indeterminate', batch.phase === 'pick' && batch.running);
@@ -330,7 +337,7 @@ export function createUI({ state, courseId, filenameOf, outputNameOf = filenameO
     if (root.activeElement !== ui.course) ui.course.value = state.course;
     if (root.activeElement !== ui.tpl) ui.tpl.value = state.template;
     ui.fmt.value = state.format;
-    if (!ui.status.classList.contains('flash')) ui.status.textContent = state.status;
+    if (!ui.status.classList.contains('flash')) renderStatus();
     const busy = !!state.download || !!state.batch?.running;
     root.querySelectorAll('.bar button').forEach((b) => (b.disabled = state.scanning || (busy && ['scan', 'download'].includes(b.dataset.act))));
     ui.fmt.disabled = busy;

@@ -19,7 +19,7 @@ import { abortError, downloadMedia, gmRequest, mediaTypeOf, saveBlob, withTimeou
 import { runPlayerCapture } from './capture.js';
 import { store } from './storage.js';
 import { createUI, formatBytes, formatDuration } from './ui.js';
-import { BATCH_LIMITS, createBatch, runBatch, cancelBatch, cancelBatchTask, batchProgress } from './batch.js';
+import { BATCH_LIMITS, createBatch, runBatch, cancelBatch, cancelBatchTask, batchProgress, batchResult } from './batch.js';
 import { createRequestLimiter } from './scheduler.js';
 import { pickDownloadTarget } from './directory.js';
 import { createOutput, isMp4Filename } from './remux.js';
@@ -63,7 +63,7 @@ function listPage() {
     // [{ name, ranges, enabled }]；全局节假日标签，跨课程自动生效
     holidays: Array.isArray(savedHolidays) ? savedHolidays : [],
     scanning: false,
-    status: '',
+    status: { text: '', kind: '' },
     download: null, // { key, filename, controller, aborting, phase, done, total, bytes, ... }，仅内存
     batch: null, // 仅内存；完成后保留每条录像结果，直到下次下载。
   };
@@ -168,7 +168,8 @@ function listPage() {
     state.collapsed = false;
 
     let sink = null;
-    let outcome;
+    let outcome = '';
+    let outcomeKind = '';
     try {
       // render 也放在 try 里：任何异常都会进入 finally，保证 state.download 被清空、页面恢复
       ui.render();
@@ -237,20 +238,20 @@ function listPage() {
       if (dl.notice) outcome += `；${dl.notice}`;
       if (remuxed.warnings?.timestamps) outcome += `，${remuxed.warnings.timestamps} 处时间戳不连续已自动接续`;
       if (target.kind !== 'file') outcome += '；已交给浏览器保存，请在下载列表确认结果';
+      outcomeKind = 'completed';
     } catch (e) {
       const cancelled = signal.aborted || (e && e.name === 'AbortError');
       let message = e && e.message;
       // 已写出 MP4 数据后才出现的编码变化无法回退，只能整条改用 TS
       if (!cancelled && e?.name === 'RemuxError' && /无法无损封装/.test(message)) message += '。请把面板中的「输出格式」切换为 TS 后重新下载';
       outcome = cancelled ? `已取消下载：${dl.filename}` : `下载失败：${dl.filename}：${message}`;
+      outcomeKind = cancelled ? '' : 'failed';
       if (!cancelled) console.warn('[Course Fetch] 下载失败', e);
     } finally {
       controller.abort(); // 确保剩余请求全部停止
       if (sink) await withTimeout(Promise.resolve().then(() => sink.abort()), 3000);
       state.download = null;
-      state.status = outcome || '';
-      ui.render();
-      ui.updateDownloadUI();
+      ui.setStatus(outcome, outcomeKind);
     }
   }
 
@@ -260,7 +261,7 @@ function listPage() {
     const batch = state.batch;
     if (!batch || batch.running) return;
     state.batch = null;
-    state.status = batch.statusBefore || '';
+    state.status = batch.statusBefore;
     ui.render();
   }
 
@@ -317,12 +318,13 @@ function listPage() {
       if (pickCancelled) {
         // 没有选择目录：什么都没开始，直接恢复页面
         state.batch = null;
-        state.status = '已取消批量下载（未选择目录）';
+        state.status = { text: '已取消批量下载（未选择目录）', kind: '' };
       } else {
         // 保留每条结果，等待用户在进度区点「确定」后恢复页面
-        state.status = `批次结束：成功 ${p.completed}，失败 ${p.failed}，取消 ${p.cancelled}`;
-        if (p.fallbacks) state.status += `；其中 ${p.fallbacks} 条编码无法无损转为 MP4，已改存为 TS`;
-        if (batch.sinkKind && batch.sinkKind !== 'file' && p.completed) state.status += '；请在浏览器下载列表确认保存结果';
+        let text = `批次结束：成功 ${p.completed}，失败 ${p.failed}，取消 ${p.cancelled}`;
+        if (p.fallbacks) text += `；其中 ${p.fallbacks} 条编码无法无损转为 MP4，已改存为 TS`;
+        if (batch.sinkKind && batch.sinkKind !== 'file' && p.completed) text += '；请在浏览器下载列表确认保存结果';
+        state.status = { text, kind: batchResult(p) };
         state.collapsed = false;
       }
       ui.render();

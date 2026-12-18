@@ -30,6 +30,11 @@ export function batchProgress(batch) {
   return totals;
 }
 
+export function batchResult({ total, completed, failed }) {
+  if (failed) return 'failed';
+  return total > 0 && completed === total ? 'completed' : '';
+}
+
 export function createBatch(entries) {
   return {
     tasks: entries.map((entry) => ({

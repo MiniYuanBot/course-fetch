@@ -44,6 +44,7 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
   const source = makeTs({ segments, framesPerSegment: 3 });
   const hevcSource = makeTs({ segments, framesPerSegment: 3, videoType: 0x24 });
   let hevc = false;
+  let blockedId = null;
   const setValue = (k, value) => {
     values.set(k, value);
     for (const listener of listeners.values()) if (listener.k === k) queueMicrotask(() => listener.cb(k, undefined, value));
@@ -104,6 +105,10 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
       let cancelled = false;
       timeout(() => {
         if (cancelled || (id === hang && name.endsWith('.ts'))) return;
+        if (id === blockedId && name === 'playlist.m3u8') {
+          options.onload({ status: 403, finalUrl: options.url });
+          return;
+        }
         let data;
         if (name === 'playlist.m3u8') {
           data = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\n';
@@ -137,6 +142,7 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
     rows()[0].querySelector('[data-row="download"]').click();
     await until(() => /已完成：|下载失败：/.test($('.status').textContent));
     assert.match($('.status').textContent, /已完成：/);
+    assert.equal($('.status').dataset.status, 'completed');
     assert.equal(picks, 1); assert.equal(saves, 0); assert.equal(blobs.length, 0);
     assert.deepEqual([...files.keys()], ['L01-2026-09-20-第3-4节.mp4']);
     assert.ok([...files.values()][0].closed);
@@ -169,6 +175,7 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
     await until(() => rows().some((r) => /自动捕获/.test(r.querySelector('.task-state').textContent)));
     $('.dl-cancel').click();
     await until(() => /批次结束：成功 0，失败 0，取消 3/.test($('.status').textContent));
+    assert.equal($('.dl').dataset.status, '');
     assert.equal(picks, 3); assert.equal(files.size, 2);
     assert.ok(tabs.every((tab) => tab.closed));
     assert.equal([...values.keys()].filter((k) => k.startsWith('capture:')).length, 0);
@@ -177,6 +184,7 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
     $('.dl-cancel').click();
     assert.ok($('.dl').hidden);
     assert.equal($('.status').textContent, statusBeforeBatch);
+    assert.equal($('.status').dataset.status, 'completed');
     assert.equal($('.count').textContent, '3 条');
     assert.ok(taskStates().every((t) => t === ''));
 
@@ -193,6 +201,7 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
     hang = null;
     $('[data-act="download"]').click();
     await until(() => /批次结束：成功 3，失败 0，取消 0/.test($('.status').textContent));
+    assert.equal($('.dl').dataset.status, 'completed');
     assert.ok(taskStates().every((t) => /已完成/.test(t)));
     assert.equal(picks, 3); assert.equal(saves, 0);
     assert.equal(blobs.length, 3);
@@ -213,6 +222,22 @@ test('打包脚本 UI 冒烟：默认 MP4、单条/批量都选目录直接写�
     assert.equal(blobs.length, 4);
     assert.equal(blobs[3].type, 'video/mp4');
     assert.equal(readMp4(new Uint8Array(await blobs[3].arrayBuffer())).tracks[0].samples.length, segments * 3);
+
+    // 单条失败和部分失败的批次都显示失败状态，成功的条目仍独立标示。
+    blockedId = '0';
+    rows()[0].querySelector('[data-row="download"]').click();
+    await until(() => /下载失败：.*403/.test($('.status').textContent));
+    assert.equal($('.status').dataset.status, 'failed');
+    $('[data-act="all"]').click();
+    $('[data-act="download"]').click();
+    await until(() => /批次结束：成功 2，失败 1，取消 0/.test($('.status').textContent));
+    assert.equal($('.dl').dataset.status, 'failed');
+    assert.equal($('.status').dataset.status, 'failed');
+    assert.deepEqual(rows().map((r) => r.querySelector('.task-state').dataset.status), ['failed', 'completed', 'completed']);
+    $('.dl-cancel').click();
+    assert.match($('.status').textContent, /下载失败：.*403/);
+    assert.equal($('.status').dataset.status, 'failed');
+    blockedId = null;
     window.showDirectoryPicker = picker;
 
     // 切换为 TS：文件名和保存内容都是原始解密 TS；选择会被记住。

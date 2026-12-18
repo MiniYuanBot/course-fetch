@@ -311,6 +311,8 @@ async function pageTest(isDirect = false) {
   root.querySelectorAll('tbody input[type=checkbox]')[1].click(); // 只保留 FAST（第 1 行）
   $('[data-act="download"]').click();
   await until(() => /批次结束：成功 1/.test($('.status').textContent), 15000, 'OPFS 批量下载');
+  chooseTheme('light');
+  if (getComputedStyle($('.dl-l1')).color !== 'rgb(22, 101, 52)') throw new Error('成功批次没有显示绿色');
   out.batchConfirm = { button: $('.dl-cancel').textContent, l1: $('.dl-l1').textContent, header: $('.count').textContent };
   $('.dl-cancel').click(); // 「确定」恢复页面
   out.afterConfirm = { dlHidden: $('.dl').hidden, header: $('.count').textContent, states: [...root.querySelectorAll('.task-state')].map((n) => n.textContent) };
@@ -323,6 +325,19 @@ async function pageTest(isDirect = false) {
   for await (const [name, handle] of opfs.entries()) {
     out.opfs.push({ name, bytes: Array.from(new Uint8Array(await (await handle.getFile()).arrayBuffer())) });
   }
+
+  window.showDirectoryPicker = async () => { throw new DOMException('拒绝目录授权', 'NotAllowedError'); };
+  $('[data-act="download"]').click();
+  await until(() => /批次结束：成功 0，失败 1/.test($('.status').textContent), 3000, '批量下载失败');
+  if (getComputedStyle($('.dl-l1')).color !== 'rgb(185, 28, 28)') throw new Error('浅色主题的失败批次没有显示红色');
+  chooseTheme('dark');
+  if (getComputedStyle($('.dl-l1')).color !== 'rgb(252, 165, 165)' ||
+      getComputedStyle($('.dl')).backgroundColor !== 'rgb(51, 31, 35)') throw new Error('深色主题的失败批次没有显示红色');
+  $('.dl-cancel').click();
+  rowBtn(0).click();
+  await until(() => /下载失败：.*拒绝目录授权/.test($('.status').textContent), 3000, '单条下载失败');
+  if (getComputedStyle($('.status')).color !== 'rgb(252, 165, 165)') throw new Error('单条下载失败没有显示红色');
+  console.info('[smoke] 下载成功和失败颜色通过');
   return out;
 }
 

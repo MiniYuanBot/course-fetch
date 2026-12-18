@@ -120,7 +120,8 @@ button.link { border: 0; background: transparent; color: var(--cf-accent); paddi
 button.link:hover:not(:disabled) { color: var(--cf-accent); background: var(--cf-selected); text-decoration: none; }
 .status { color: var(--cf-muted); overflow-wrap: anywhere; }
 .status:empty { display: none; }
-.status.flash { color: var(--cf-success); }
+.status[data-status="failed"] { color: var(--cf-danger); }
+.status[data-status="completed"], .status.flash { color: var(--cf-success); }
 details summary { width: fit-content; border-radius: 4px; }
 details ul { margin: 8px 0 0; padding-left: 20px; max-height: 100px; overflow: auto; }
 .warn { color: var(--cf-warning); background: var(--cf-warning-bg); padding: 8px 12px; border-radius: 6px; }
@@ -160,8 +161,10 @@ tr.excluded .fn { text-decoration: line-through; }
 .dl-l2 { color: var(--cf-muted); font-size: 12px; }
 .dl-warn { color: var(--cf-danger); background: var(--cf-danger-bg); padding: 8px; border-radius: 4px; font-size: 12px; }
 .dl-note { color: var(--cf-warning); background: var(--cf-warning-bg); padding: 8px; border-radius: 4px; font-size: 12px; }
-.dl.done { background: var(--cf-success-bg); }
-.dl.done .dl-l1 { color: var(--cf-success); }
+.dl[data-status="completed"] { background: var(--cf-success-bg); }
+.dl[data-status="completed"] .dl-l1 { color: var(--cf-success); }
+.dl[data-status="failed"] { background: var(--cf-danger-bg); }
+.dl[data-status="failed"] .dl-l1 { color: var(--cf-danger); }
 .dl.done .dl-cancel { font-weight: 600; }
 .task-state { display: block; color: var(--cf-muted); white-space: normal; max-width: 240px; font-size: 12px; }
 .task-state[data-status="failed"] { color: var(--cf-danger); }
